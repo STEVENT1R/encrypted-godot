@@ -1,0 +1,144 @@
+name: Build Encrypted Godot (Windows + Android arm64 & arm32 + Gradle Ready)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target_job: [windows-editor, windows-templates, android-templates]
+    timeout-minutes: 240
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx3g"
+      SCRIPT_AES256_ENCRYPTION_KEY: ${{ secrets.SCRIPT_AES256_ENCRYPTION_KEY }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Clone latest stable Godot source
+        run: |
+          LATEST_TAG=$(curl -s https://api.github.com/repos/godotengine/godot/releases/latest | grep '"tag_name":' | head -n1 | cut -d '"' -f4)
+          echo "Cloning Godot release tag: ${LATEST_TAG}"
+          git clone --depth 1 --branch "${LATEST_TAG}" https://github.com/godotengine/godot.git godot
+
+      - name: Inject AES-256 encryption key (32 bytes)
+        run: |
+          python3 - << 'EOF'
+          import os
+
+          key_hex = os.environ.get("SCRIPT_AES256_ENCRYPTION_KEY", "").strip()
+          if not key_hex:
+              raise RuntimeError("SCRIPT_AES256_ENCRYPTION_KEY is missing or empty in GitHub Secrets!")
+
+          if len(key_hex) != 64:
+              raise ValueError(f"SCRIPT_AES256_ENCRYPTION_KEY must be exactly 64 hex chars (32 bytes), got {len(key_hex)}.")
+
+          try:
+              key_bytes = bytes.fromhex(key_hex)
+          except ValueError as e:
+              raise ValueError("SCRIPT_AES256_ENCRYPTION_KEY must contain only hexadecimal characters (0-9, a-f).") from e
+
+          if len(key_bytes) != 32:
+              raise ValueError(f"Decoded key must be 32 bytes, got {len(key_bytes)} bytes.")
+
+          hex_list = ", ".join(f"0x{b:02x}" for b in key_bytes)
+
+          targets = {
+              "godot/editor/encryption_key.gen.cpp": f"""/* THIS FILE IS GENERATED DO NOT EDIT */
+          #include "editor/encryption_key.h"
+
+          const uint8_t editor_encryption_key[32] = {{
+          \t{hex_list}
+          }};
+          """,
+              "godot/core/script_encryption_key.gen.cpp": f"""/* THIS FILE IS GENERATED DO NOT EDIT */
+          #include "core/script_encryption_key.h"
+
+          const uint8_t script_encryption_key[32] = {{
+          \t{hex_list}
+          }};
+          """,
+          }
+
+          for path, content in targets.items():
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(content)
+              print(f"Successfully wrote 32-byte key to: {path}")
+          EOF
+
+      - name: Install system dependencies & Android/Gradle tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential scons pkg-config python3 mingw-w64 zip unzip curl git
+
+          if [ "${{ matrix.target_job }}" = "windows-editor" ] || [ "${{ matrix.target_job }}" = "windows-templates" ]; then
+            sudo update-alternatives --install /usr/bin/x86_64-w64-mingw32-g++ x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix 100
+            sudo update-alternatives --install /usr/bin/x86_64-w64-mingw32-gcc x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix 100
+            sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+            sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          fi
+
+          if [ "${{ matrix.target_job }}" = "android-templates" ]; then
+            yes | ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
+            ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;23.2.8568313" "cmake;3.22.1"
+          fi
+
+      - name: Build Windows Editor
+        if: matrix.target_job == 'windows-editor'
+        run: |
+          cd godot
+          scons platform=windows target=editor arch=x86_64 tools=yes d3d12=no -j2
+
+      - name: Build Windows Export Templates
+        if: matrix.target_job == 'windows-templates'
+        run: |
+          cd godot
+          scons platform=windows target=template_release arch=x86_64 tools=no d3d12=no -j2
+          scons platform=windows target=template_debug arch=x86_64 tools=no d3d12=no -j2
+
+      - name: Build Android Templates (arm64 & arm32) + Gradle Templates
+        if: matrix.target_job == 'android-templates'
+        run: |
+          cd godot
+          scons platform=android target=template_release arch=arm64 -j2
+          scons platform=android target=template_debug arch=arm64 -j2
+          scons platform=android target=template_release arch=arm32 -j2
+          scons platform=android target=template_debug arch=arm32 -j2
+
+          cd platform/android/java
+          chmod +x ./gradlew
+          ./gradlew --no-daemon generateGodotTemplates
+
+      - name: Package Artifacts
+        run: |
+          mkdir -p dist
+          if [ "${{ matrix.target_job }}" = "windows-editor" ]; then
+            cp godot/bin/*editor*.exe dist/ 2>/dev/null || true
+          elif [ "${{ matrix.target_job }}" = "windows-templates" ]; then
+            cp godot/bin/*windows*.exe dist/ 2>/dev/null || true
+          elif [ "${{ matrix.target_job }}" = "android-templates" ]; then
+            find godot/bin -maxdepth 1 -type f \( -name "*.apk" -o -name "*.aar" \) -exec cp {} dist/ \;
+            find godot/platform/android/java/build -type f \( -name "*.apk" -o -name "*.aar" \) -exec cp {} dist/ \;
+          fi
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target_job }}
+          path: dist/

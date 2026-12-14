@@ -1,4 +1,4 @@
-name: Build Encrypted Godot Android Templates
+name: Build Encrypted Godot Android Templates Only
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-android-templates:
+  build-android-only:
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:

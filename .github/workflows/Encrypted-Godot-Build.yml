@@ -1,4 +1,4 @@
-name: Build Encrypted Godot (Windows + Android arm64 & arm32 + Gradle Ready)
+name: Build Encrypted Godot (Windows + Android arm64 & arm32)
 
 on:
   push:
@@ -12,11 +12,9 @@ jobs:
       fail-fast: false
       matrix:
         target_job: [windows-editor, windows-templates, android-templates]
-    timeout-minutes: 240
+    timeout-minutes: 180
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-      GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx3g"
       SCRIPT_AES256_ENCRYPTION_KEY: ${{ secrets.SCRIPT_AES256_ENCRYPTION_KEY }}
 
     steps:
@@ -24,41 +22,37 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Java 17
+        if: matrix.target_job == 'android-templates'
         uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
-          cache: 'gradle'
 
-      - name: Clone latest stable Godot source
+      - name: Clone Godot source
         run: |
           LATEST_TAG=$(curl -s https://api.github.com/repos/godotengine/godot/releases/latest | grep '"tag_name":' | head -n1 | cut -d '"' -f4)
-          echo "Cloning Godot release tag: ${LATEST_TAG}"
+          echo "Cloning Godot tag: ${LATEST_TAG}"
           git clone --depth 1 --branch "${LATEST_TAG}" https://github.com/godotengine/godot.git godot
 
-      - name: Inject AES-256 encryption key (32 bytes)
+      - name: Inject AES-256 encryption key
         run: |
           python3 - << 'EOF'
           import os
 
           key_hex = os.environ.get("SCRIPT_AES256_ENCRYPTION_KEY", "").strip()
           if not key_hex:
-              raise RuntimeError("SCRIPT_AES256_ENCRYPTION_KEY is missing or empty in GitHub Secrets!")
+              raise RuntimeError("SCRIPT_AES256_ENCRYPTION_KEY is empty in GitHub Secrets!")
 
           if len(key_hex) != 64:
-              raise ValueError(f"SCRIPT_AES256_ENCRYPTION_KEY must be exactly 64 hex chars (32 bytes), got {len(key_hex)}.")
+              raise ValueError(f"SCRIPT_AES256_ENCRYPTION_KEY must be 64 hex chars (32 bytes), got {len(key_hex)}.")
 
-          try:
-              key_bytes = bytes.fromhex(key_hex)
-          except ValueError as e:
-              raise ValueError("SCRIPT_AES256_ENCRYPTION_KEY must contain only hexadecimal characters (0-9, a-f).") from e
-
+          key_bytes = bytes.fromhex(key_hex)
           if len(key_bytes) != 32:
               raise ValueError(f"Decoded key must be 32 bytes, got {len(key_bytes)} bytes.")
 
           hex_list = ", ".join(f"0x{b:02x}" for b in key_bytes)
 
-          targets = {
+          files = {
               "godot/editor/encryption_key.gen.cpp": f"""/* THIS FILE IS GENERATED DO NOT EDIT */
           #include "editor/encryption_key.h"
 
@@ -75,14 +69,14 @@ jobs:
           """,
           }
 
-          for path, content in targets.items():
+          for path, content in files.items():
               os.makedirs(os.path.dirname(path), exist_ok=True)
               with open(path, "w", encoding="utf-8") as f:
                   f.write(content)
-              print(f"Successfully wrote 32-byte key to: {path}")
+              print(f"Wrote 32-byte key to: {path}")
           EOF
 
-      - name: Install system dependencies & Android/Gradle tooling
+      - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential scons pkg-config python3 mingw-w64 zip unzip curl git
@@ -96,7 +90,7 @@ jobs:
 
           if [ "${{ matrix.target_job }}" = "android-templates" ]; then
             yes | ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
-            ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;23.2.8568313" "cmake;3.22.1"
+            ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --install "ndk;23.2.8568313" "cmake;3.22.1"
           fi
 
       - name: Build Windows Editor
@@ -112,7 +106,7 @@ jobs:
           scons platform=windows target=template_release arch=x86_64 tools=no d3d12=no -j2
           scons platform=windows target=template_debug arch=x86_64 tools=no d3d12=no -j2
 
-      - name: Build Android Templates (arm64 & arm32) + Gradle Templates
+      - name: Build Android Templates (arm64 & arm32)
         if: matrix.target_job == 'android-templates'
         run: |
           cd godot
@@ -121,11 +115,7 @@ jobs:
           scons platform=android target=template_release arch=arm32 -j2
           scons platform=android target=template_debug arch=arm32 -j2
 
-          cd platform/android/java
-          chmod +x ./gradlew
-          ./gradlew --no-daemon generateGodotTemplates
-
-      - name: Package Artifacts
+      - name: Collect Artifacts
         run: |
           mkdir -p dist
           if [ "${{ matrix.target_job }}" = "windows-editor" ]; then
@@ -133,8 +123,8 @@ jobs:
           elif [ "${{ matrix.target_job }}" = "windows-templates" ]; then
             cp godot/bin/*windows*.exe dist/ 2>/dev/null || true
           elif [ "${{ matrix.target_job }}" = "android-templates" ]; then
-            find godot/bin -maxdepth 1 -type f \( -name "*.apk" -o -name "*.aar" \) -exec cp {} dist/ \;
-            find godot/platform/android/java/build -type f \( -name "*.apk" -o -name "*.aar" \) -exec cp {} dist/ \;
+            cp godot/bin/*.apk dist/ 2>/dev/null || true
+            cp godot/bin/*.aar dist/ 2>/dev/null || true
           fi
 
       - name: Upload Artifact

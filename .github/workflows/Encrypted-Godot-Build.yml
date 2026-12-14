@@ -5,103 +5,100 @@ on:
     branches: [main]
   workflow_dispatch:
 
+env:
+  # Must match the editor version you export with
+  GODOT_TAG: 4.8-stable
+
 jobs:
-  build-android-templates:
+  compile:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-      GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx3g"
-      SCRIPT_AES256_ENCRYPTION_KEY: ${{ secrets.SCRIPT_AES256_ENCRYPTION_KEY }}
-
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [template_release, template_debug]
+        arch: [arm64, arm32]
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Check encryption key
+        env:
+          KEY: ${{ secrets.SCRIPT_AES256_ENCRYPTION_KEY }}
+        run: |
+          [[ "$KEY" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::Secret must be exactly 64 hex characters"; exit 1; }
 
-      - name: Set up Java 17
-        uses: actions/setup-java@v5
+      - name: Clone Godot
+        run: git clone --depth 1 --branch "$GODOT_TAG" https://github.com/godotengine/godot.git godot
+
+      - uses: actions/setup-java@v5
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
 
-      - name: Clone Godot source
+      - name: Install SCons, Android SDK and NDK
         run: |
-          LATEST_TAG=$(curl -s https://api.github.com/repos/godotengine/godot/releases/latest | grep '"tag_name":' | head -n1 | cut -d '"' -f4)
-          echo "Cloning Godot tag: ${LATEST_TAG}"
-          git clone --depth 1 --branch "${LATEST_TAG}" https://github.com/godotengine/godot.git godot
+          pipx install scons
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-36" "build-tools;36.1.0" "ndk;29.0.14206865"
 
-      - name: Inject AES-256 encryption key (32 bytes)
+      - name: Install Swappy
+        working-directory: godot
+        run: python3 misc/scripts/install_swappy_android.py
+
+      - name: Compile
+        working-directory: godot
+        env:
+          # SCons reads this variable and embeds the key itself
+          SCRIPT_AES256_ENCRYPTION_KEY: ${{ secrets.SCRIPT_AES256_ENCRYPTION_KEY }}
         run: |
-          python3 - << 'EOF'
-          import os
+          scons platform=android target=${{ matrix.target }} arch=${{ matrix.arch }} \
+            production=yes swappy=yes accesskit=no -j"$(nproc)"
 
-          key_hex = os.environ.get("SCRIPT_AES256_ENCRYPTION_KEY", "").strip()
-          if not key_hex:
-              raise RuntimeError("SCRIPT_AES256_ENCRYPTION_KEY is missing or empty in GitHub Secrets!")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libs-${{ matrix.target }}-${{ matrix.arch }}
+          path: godot/platform/android/java/lib/libs/
+          if-no-files-found: error
 
-          if len(key_hex) != 64:
-              raise ValueError(f"SCRIPT_AES256_ENCRYPTION_KEY must be 64 hex chars (32 bytes), got {len(key_hex)}.")
+  package:
+    needs: compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Clone Godot
+        run: git clone --depth 1 --branch "$GODOT_TAG" https://github.com/godotengine/godot.git godot
 
-          key_bytes = bytes.fromhex(key_hex)
-          if len(key_bytes) != 32:
-              raise ValueError(f"Decoded key must be 32 bytes, got {len(key_bytes)} bytes.")
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
 
-          hex_list = ", ".join(f"0x{b:02x}" for b in key_bytes)
-
-          files = {
-              "godot/editor/encryption_key.gen.cpp": f"""/* THIS FILE IS GENERATED DO NOT EDIT */
-          #include "editor/encryption_key.h"
-
-          const uint8_t editor_encryption_key[32] = {{
-          \t{hex_list}
-          }};
-          """,
-              "godot/core/script_encryption_key.gen.cpp": f"""/* THIS FILE IS GENERATED DO NOT EDIT */
-          #include "core/script_encryption_key.h"
-
-          const uint8_t script_encryption_key[32] = {{
-          \t{hex_list}
-          }};
-          """,
-          }
-
-          for path, content in files.items():
-              os.makedirs(os.path.dirname(path), exist_ok=True)
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(content)
-              print(f"Wrote 32-byte key to: {path}")
-          EOF
-
-      - name: Install Android SDK, NDK, and CMake
+      - name: Install SCons and Android SDK
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential scons pkg-config python3 zip unzip curl git
-          yes | ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
-          ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;23.2.8568313" "cmake;3.22.1"
+          pipx install scons
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-36" "build-tools;36.1.0" "ndk;29.0.14206865"
 
-      - name: Build Android Templates (arm64 & arm32)
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: libs-*
+          path: godot/platform/android/java/lib/libs
+          merge-multiple: true
+
+      - name: Generate templates
+        working-directory: godot/platform/android/java
         run: |
-          cd godot
-          scons platform=android target=template_release arch=arm64 -j2
-          scons platform=android target=template_debug arch=arm64 -j2
-          scons platform=android target=template_release arch=arm32 -j2
-          scons platform=android target=template_debug arch=arm32 -j2
-
-          cd platform/android/java
-          chmod +x ./gradlew
+          chmod +x gradlew
           ./gradlew --no-daemon generateGodotTemplates
 
-      - name: Collect Android Artifacts
+      - name: Collect templates
         run: |
-          mkdir -p dist
-          ls -la godot/bin || true
-          find godot/bin -maxdepth 1 -type f \( -name "*.apk" -o -name "*.aar" -o -name "*.so" -o -name "*android*" \) -exec cp -f {} dist/ \;
-          find godot/platform/android/java/build -type f \( -name "*.apk" -o -name "*.aar" \) -exec cp -f {} dist/ \; 2>/dev/null || true
-          ls -la dist || true
+          mkdir dist
+          cp godot/bin/android_release.apk godot/bin/android_debug.apk godot/bin/android_source.zip dist/
+          unzip -l dist/android_release.apk | grep libgodot_android.so
 
-      - name: Upload Android Templates Artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: android-templates
           path: dist/
+          if-no-files-found: error

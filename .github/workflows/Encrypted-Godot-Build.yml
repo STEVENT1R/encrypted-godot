@@ -1,4 +1,4 @@
-name: Build Encrypted Godot Android Templates Only
+name: Build Encrypted Godot Android Templates
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-android-only:
+  build-android-templates:
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
@@ -24,7 +24,6 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-          cache: 'gradle'
 
       - name: Clone Godot source
         run: |

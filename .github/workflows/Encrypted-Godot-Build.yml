@@ -1,4 +1,4 @@
-name: Build Encrypted Godot Android Templates
+name: Build Godot Editor + Encrypted Templates
 
 on:
   push:
@@ -10,6 +10,53 @@ env:
   GODOT_TAG: 4.8-stable
 
 jobs:
+  # Editor is built WITHOUT the key on purpose (keeps "Export as Patch" working)
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [editor, template_release, template_debug]
+    steps:
+      - name: Check encryption key
+        if: matrix.target != 'editor'
+        shell: bash
+        env:
+          KEY: ${{ secrets.SCRIPT_AES256_ENCRYPTION_KEY }}
+        run: |
+          [[ "$KEY" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::Secret must be exactly 64 hex characters"; exit 1; }
+
+      - name: Clone Godot
+        shell: bash
+        run: git clone --depth 1 --branch "$GODOT_TAG" https://github.com/godotengine/godot.git godot
+
+      - name: Install SCons and Windows dependencies
+        working-directory: godot
+        shell: bash
+        run: |
+          python -m pip install scons
+          python misc/scripts/install_d3d12_sdk_windows.py
+          python misc/scripts/install_angle.py
+          python misc/scripts/install_accesskit.py
+
+      - name: Compile
+        working-directory: godot
+        shell: bash
+        env:
+          # Empty for the editor, the real key for templates
+          SCRIPT_AES256_ENCRYPTION_KEY: ${{ matrix.target != 'editor' && secrets.SCRIPT_AES256_ENCRYPTION_KEY || '' }}
+        run: |
+          scons platform=windows target=${{ matrix.target }} arch=x86_64 production=yes
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.target }}
+          path: |
+            godot/bin/*.exe
+            godot/bin/*.dll
+          if-no-files-found: error
+
   compile:
     runs-on: ubuntu-latest
     timeout-minutes: 350
@@ -95,7 +142,9 @@ jobs:
         run: |
           mkdir dist
           cp godot/bin/android_release.apk godot/bin/android_debug.apk godot/bin/android_source.zip dist/
-          unzip -l dist/android_release.apk | grep libgodot_android.so
+          for abi in arm64-v8a armeabi-v7a; do
+            unzip -l dist/android_release.apk | grep "lib/$abi/libgodot_android.so"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
